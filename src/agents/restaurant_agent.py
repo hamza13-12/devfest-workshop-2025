@@ -3,6 +3,7 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain.messages import HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.checkpoint.memory import InMemorySaver
 
 from settings import DEFAULT_MODEL_ID, DEFAULT_TEMPERATURE, GOOGLE_API_KEY
 from src.agents.prompts import get_system_prompt
@@ -76,11 +77,22 @@ class RestaurantAgent:
             google_api_key=GOOGLE_API_KEY
         )
 
+        # Conversation memory: persists the full message history (including tool
+        # results) per session/thread, so the agent reuses earlier tool outputs
+        # instead of re-calling tools (e.g. re-running search_menu) every turn.
+        #
+        # InMemorySaver is process-local: state is lost on restart and is not
+        # shared across workers. For durable, multi-process production, swap in a
+        # persistent checkpointer (langgraph-checkpoint-postgres or -redis) keyed
+        # the same way by thread_id — no other changes required.
+        self.checkpointer = InMemorySaver()
+
         # Create agent using modern LangChain API
         self.agent = create_agent(
             model=self.model,
             tools=self.tools,
-            system_prompt=self.system_prompt
+            system_prompt=self.system_prompt,
+            checkpointer=self.checkpointer,
         )
 
         logger.info(f"RestaurantAgent initialized with model: {self.model_id}")
@@ -110,10 +122,27 @@ class RestaurantAgent:
                     error="Message cannot be empty"
                 )
 
+            # Per-session memory thread. The checkpointer retains this thread's
+            # full history (including tool results), so the agent can reference
+            # earlier tool outputs instead of re-calling tools each turn.
+            thread_id = context.session_id if context and context.session_id else "default-session"
+            config = {"configurable": {"thread_id": thread_id}}
+
+            # How many messages are already persisted for this thread? We use
+            # this to isolate the messages produced by THIS turn afterwards.
+            try:
+                snapshot = await self.agent.aget_state(config)
+                prev_count = len(snapshot.values.get("messages", [])) if snapshot.values else 0
+            except Exception:
+                prev_count = 0
+
             messages_to_send = []
 
-            # Add conversation history as context if available
-            if message_history and len(message_history) > 0:
+            # Cold-start fallback: if this thread has no server-side memory yet
+            # (first message, or after a restart) but the client sent prior
+            # history, seed the conversation with it once. During a live session
+            # the checkpointer is authoritative and this block is skipped.
+            if prev_count == 0 and message_history and len(message_history) > 0:
                 history_text = "CONVERSATION HISTORY:\n"
                 for msg in message_history:
                     # Handle both dict and Pydantic model
@@ -129,32 +158,37 @@ class RestaurantAgent:
                     history_text += f"{role.upper()}: {content}\n"
 
                 messages_to_send.append(HumanMessage(content=history_text))
-                logger.info(f"Including {len(message_history)} previous messages as context")
+                logger.info(f"Seeding thread {thread_id} with {len(message_history)} prior messages")
 
             # Add current message
             messages_to_send.append(HumanMessage(content=message))
 
             logger.info(f"Processing message: {message[:100]}...")
 
-            # Run agent with modern API
+            # Run agent with persistent per-thread memory
             try:
-                result = await self.agent.ainvoke({
-                    "messages": messages_to_send
-                })
+                result = await self.agent.ainvoke(
+                    {"messages": messages_to_send},
+                    config=config,
+                )
 
-                # Extract output from messages
-                messages = result.get("messages", [])
+                # ainvoke returns the FULL accumulated thread history; slice off
+                # everything that existed before this turn to isolate new output.
+                all_messages = result.get("messages", [])
+                new_messages = all_messages[prev_count:]
+
+                # Final response is the last message in the thread
                 output = ""
-                if messages:
-                    last_message = messages[-1]
+                if all_messages:
+                    last_message = all_messages[-1]
                     if hasattr(last_message, "content"):
-                        output = last_message.content
+                        output = self._extract_text_from_response(last_message.content)
                     else:
                         output = str(last_message)
 
-                # Extract tool calls from agent execution
-                tool_calls = self._extract_tool_calls(messages)
-                logger.info(f"Extracted {len(tool_calls)} tool calls from agent execution")
+                # Only report tool calls made during THIS turn
+                tool_calls = self._extract_tool_calls(new_messages)
+                logger.info(f"Extracted {len(tool_calls)} tool calls from this turn")
 
             except Exception as e:
                 logger.error(f"Agent execution error: {e}")

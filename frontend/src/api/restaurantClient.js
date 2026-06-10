@@ -67,6 +67,14 @@ class RestaurantClient {
       return false;
     }
   }
+
+  async getRecentOrders(sessionId) {
+    const response = await fetch(`${this.baseUrl}/api/orders/recent?session_id=${sessionId}`);
+    if (!response.ok) {
+      throw new Error(`HTTP error! status: ${response.status}`);
+    }
+    return response.json();
+  }
 }
 
 export default new RestaurantClient();

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from settings import KITCHEN_DELAY_SECONDS, MAX_ORDER_ITEMS
 from src.models import Order, OrderItem, OrderStatus
+from src.tools.search_menu import load_menu_data
 from src.utils import get_logger
 from src.utils.context import log_tool_call
 
@@ -90,6 +91,13 @@ def place_order(
                 message=f"Maximum {MAX_ORDER_ITEMS} items allowed per order"
             )
 
+        # Load the menu once and index it for price lookup / validation.
+        # Match by menu_item_id, falling back to a case-insensitive name match
+        # in case the agent passes the display name instead of the id.
+        menu_items = load_menu_data()
+        menu_by_id = {item.id: item for item in menu_items}
+        menu_by_name = {item.name.lower(): item for item in menu_items}
+
         # Create order items
         order_items = []
         total = 0.0
@@ -108,11 +116,24 @@ def place_order(
                     message="Item quantity must be between 1 and 10"
                 )
 
-            # Mock price lookup (in real app, would query menu database)
-            price = 15.99  # Placeholder price
+            # Look up the real menu item to get its actual price and validate it.
+            item_key = str(item_data["menu_item_id"]).strip()
+            menu_item = menu_by_id.get(item_key) or menu_by_name.get(item_key.lower())
+            if menu_item is None:
+                return PlaceOrderResult(
+                    success=False,
+                    message=f"Menu item '{item_key}' not found. Please check the menu and try again."
+                )
+            if not menu_item.available:
+                return PlaceOrderResult(
+                    success=False,
+                    message=f"Sorry, '{menu_item.name}' is currently unavailable."
+                )
+
+            price = menu_item.price
 
             order_item = OrderItem(
-                menu_item_id=item_data["menu_item_id"],
+                menu_item_id=menu_item.id,
                 quantity=quantity,
                 special_instructions=item_data.get("special_instructions"),
                 price=price,

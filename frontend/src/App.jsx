@@ -1,6 +1,55 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import restaurantClient from './api/restaurantClient';
 
+// Lightweight, dependency-free Markdown -> HTML for the agent's responses.
+// Escapes HTML first (so model output can't inject markup), then formats the
+// subset the agent emits: **bold**, *italic*, `code`, bullet/numbered lists.
+function renderMarkdownToHtml(text) {
+  if (text == null) return '';
+
+  // 1) Escape HTML so nothing the model returns can become live markup.
+  let s = String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  // 2) Inline code and bold (run before list/italic parsing).
+  s = s.replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-black/10 text-sm font-mono">$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  // Remaining single *...* becomes italic (bold already consumed above).
+  const inline = (line) => line.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+
+  // 3) Build block structure line-by-line (lists + paragraphs).
+  const lines = s.split('\n');
+  let html = '';
+  let inUl = false;
+  let inOl = false;
+  const closeLists = () => {
+    if (inUl) { html += '</ul>'; inUl = false; }
+    if (inOl) { html += '</ol>'; inOl = false; }
+  };
+
+  for (const line of lines) {
+    const ulMatch = line.match(/^\s*[*-]\s+(.*)$/);
+    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+    if (ulMatch) {
+      if (!inUl) { closeLists(); html += '<ul class="list-disc ml-5 my-1 space-y-0.5">'; inUl = true; }
+      html += `<li>${inline(ulMatch[1])}</li>`;
+    } else if (olMatch) {
+      if (!inOl) { closeLists(); html += '<ol class="list-decimal ml-5 my-1 space-y-0.5">'; inOl = true; }
+      html += `<li>${inline(olMatch[1])}</li>`;
+    } else if (line.trim() === '') {
+      closeLists();
+    } else {
+      closeLists();
+      html += `<p class="my-1">${inline(line)}</p>`;
+    }
+  }
+  closeLists();
+  return html;
+}
+
 function App() {
   const [messages, setMessages] = useState([]);
   const [inputMessage, setInputMessage] = useState('');
@@ -40,8 +89,7 @@ function App() {
 
     const pollOrderStatus = async () => {
       try {
-        const response = await fetch(`http://localhost:9000/api/orders/recent?session_id=${sessionId}`);
-        const data = await response.json();
+        const data = await restaurantClient.getRecentOrders(sessionId);
 
         const myOrder = data.orders?.find(o => o.id === currentOrderId);
         if (myOrder && myOrder.status === 'ready') {
@@ -119,7 +167,7 @@ function App() {
           const match = orderPlaced.result.match(/ORD-[A-Z0-9]+/);
           if (match) {
             setCurrentOrderId(match[0]);
-            logger.info(`Tracking order: ${match[0]}`);
+            console.log(`Tracking order: ${match[0]}`);
           }
         }
       }
@@ -215,7 +263,14 @@ function App() {
               ? 'bg-red-100 text-red-800'
               : 'bg-gray-100 text-gray-800'
         }`}>
-          <p className="whitespace-pre-wrap">{message.content}</p>
+          {isUser ? (
+            <p className="whitespace-pre-wrap">{message.content}</p>
+          ) : (
+            <div
+              className="markdown-content text-sm leading-relaxed"
+              dangerouslySetInnerHTML={{ __html: renderMarkdownToHtml(message.content) }}
+            />
+          )}
           {message.metadata?.tool_calls && (
             <div className="mt-2 pt-2 border-t border-gray-300">
               <span className="text-xs opacity-70">
@@ -324,7 +379,7 @@ function App() {
             🍕 Restaurant AI Agent
           </h1>
           <p className="text-gray-600">
-            DevFest Pakistan 2025 - Production-Ready AI with Gemini & LangChain
+            Cloudpacer Workshop Series 2026 - Production-Ready AI with Gemini & LangChain
           </p>
           <div className="flex gap-2 mt-4">
             <span className={`px-3 py-1 rounded-full text-sm ${
@@ -335,7 +390,7 @@ function App() {
               {isConnected ? '● Connected' : '○ Disconnected'}
             </span>
             <span className="px-3 py-1 bg-blue-100 text-blue-800 rounded-full text-sm">
-              Gemini 2.0
+              Gemini 3
             </span>
             <span className="px-3 py-1 bg-gray-100 text-gray-800 rounded-full text-sm">
               Session: {sessionId.substring(0, 15)}...
